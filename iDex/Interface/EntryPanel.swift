@@ -127,8 +127,13 @@ struct EntryPanel: View {
                         }
                     }.buttonStyle(.plain).foregroundStyle(DexTheme.cream).accessibilityIdentifier("catalog-button")
                     Spacer()
-                    Text(store.confidence.map { "\(Int($0 * 100))%" } ?? store.text("GEN. I", "第一世代", "第1世代"))
-                        .font(DexTheme.pixel(7)).foregroundStyle(.white.opacity(0.5))
+                    // The scan's confidence, and nothing when there is none.
+                    // This used to fall back to a generation label, which the
+                    // catalogue outgrew once it covered all of them.
+                    if let confidence = store.confidence {
+                        Text("\(Int(confidence * 100))%")
+                            .font(DexTheme.pixel(7)).foregroundStyle(.white.opacity(0.5))
+                    }
                     if let onClose {
                         Button(action: onClose) {
                             Text(store.text("CLOSE", "关闭", "閉じる"))
