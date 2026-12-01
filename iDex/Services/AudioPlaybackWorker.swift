@@ -81,7 +81,11 @@ nonisolated final class AudioPlaybackWorker: DeviceAudioPlayback, @unchecked Sen
     private var currentCue: DeviceSound?
     private var synthesizer: AVSpeechSynthesizer?
     private var speechObserver: SpeechPlaybackObserver?
-    private var voices: [String: AVSpeechSynthesisVoice] = [:]
+    /// Ordered narration candidates per language, best first.
+    private var voiceCandidates: [String: [AVSpeechSynthesisVoice]] = [:]
+    /// Voices iOS will not let this app capture. Rebuilt each launch, because
+    /// which voices are restricted changes with the system, not with the app.
+    private var unusableVoices: Set<String> = []
     /// Speech is rendered offline and played as one buffer, so it needs its own
     /// node: scheduling it on the cue player would cut a cry short.
     private var speechPlayer: AVAudioPlayerNode?
@@ -311,10 +315,8 @@ nonisolated final class AudioPlaybackWorker: DeviceAudioPlayback, @unchecked Sen
             self.speechPlayer?.stop()
             self.speechRequest = request
             self.speechPlaying = false
-            let voice = self.voices[languageCode] ?? Self.narrationVoice(for: languageCode)
-            if let voice { self.voices[languageCode] = voice }
             guard !request.isCancelled else { return }
-            self.render(text: text, languageCode: languageCode, voice: voice,
+            self.render(text: text, languageCode: languageCode, attempt: 0,
                         on: synthesizer, request: request)
         }
     }
@@ -322,24 +324,40 @@ nonisolated final class AudioPlaybackWorker: DeviceAudioPlayback, @unchecked Sen
     /// Silence ahead of the reading, so it does not tread on the cry that
     /// confirms a scan.
     private static let speechLeadIn = 0.2
+    /// How long synthesis may take before the reading is spoken plainly
+    /// instead. An entry is a couple of sentences; this is generous.
+    private static let renderTimeout: DispatchTimeInterval = .seconds(5)
+    /// Peak amplitude below which a rendering counts as silent.
+    private static let silenceFloor: Float = 0.001
 
-    /// A male voice at the smoothest quality the device has installed. The
-    /// electronic character is supplied deliberately by `RetroVoiceProcessor`,
-    /// so the source should be as fluent as possible rather than as synthetic
-    /// as possible: a compact voice only sounds broken once the chain runs.
-    private static func narrationVoice(for languageCode: String) -> AVSpeechSynthesisVoice? {
+    /// Narration candidates, best first: male voices ahead of the rest, and
+    /// within each the smoothest quality installed. The electronic character is
+    /// supplied deliberately by `RetroVoiceProcessor`, so the source should be
+    /// as fluent as possible rather than as synthetic as possible.
+    ///
+    /// A list rather than one choice, because the best voice is also the most
+    /// likely to be one iOS refuses to let this app capture.
+    private static func narrationVoices(for languageCode: String) -> [AVSpeechSynthesisVoice] {
         let available = AVSpeechSynthesisVoice.speechVoices()
         let prefix = languageCode.prefix(2).lowercased()
         let sameLanguage = available.filter { $0.language.lowercased().hasPrefix(prefix) }
-        guard !sameLanguage.isEmpty else { return AVSpeechSynthesisVoice(language: languageCode) }
+        guard !sameLanguage.isEmpty else {
+            return [AVSpeechSynthesisVoice(language: languageCode)].compactMap { $0 }
+        }
         let exact = sameLanguage.filter { $0.language.caseInsensitiveCompare(languageCode) == .orderedSame }
         let pool = exact.isEmpty ? sameLanguage : exact
-        // Fall back to the whole pool where no male voice is installed, rather
-        // than going silent on that language.
-        let male = pool.filter { $0.gender == .male }
-        let candidates = male.isEmpty ? pool : male
-        return candidates.max { Self.fluency($0) < Self.fluency($1) }
-            ?? AVSpeechSynthesisVoice(language: languageCode)
+        return pool.sorted { left, right in
+            let leftMale = left.gender == .male, rightMale = right.gender == .male
+            if leftMale != rightMale { return leftMale }
+            return fluency(left) > fluency(right)
+        }
+    }
+
+    /// Candidates still worth trying this launch.
+    private func usableVoices(for languageCode: String) -> [AVSpeechSynthesisVoice] {
+        let all = voiceCandidates[languageCode] ?? Self.narrationVoices(for: languageCode)
+        voiceCandidates[languageCode] = all
+        return all.filter { !unusableVoices.contains($0.identifier) }
     }
 
     private static func fluency(_ voice: AVSpeechSynthesisVoice) -> Int {
@@ -367,37 +385,81 @@ nonisolated final class AudioPlaybackWorker: DeviceAudioPlayback, @unchecked Sen
     /// Synthesis is written to buffers instead of spoken directly: the retro
     /// chain needs the whole reading before it can normalize it, and playing
     /// one finished buffer also removes the stutter of streamed synthesis.
-    private func render(text: String, languageCode: String, voice: AVSpeechSynthesisVoice?,
+    ///
+    /// Capture is not available for every voice. iOS reports no error for the
+    /// ones it withholds — it returns correctly sized silence, or never calls
+    /// back at all — so both outcomes have to be treated as a failure of this
+    /// voice and retried with the next, ending in a plain reading rather than
+    /// in silence.
+    private func render(text: String, languageCode: String, attempt index: Int,
                         on synthesizer: AVSpeechSynthesizer, request: AudioPlaybackRequest) {
-        let collector = SpeechSampleCollector()
-        synthesizer.write(Self.utterance(text: text, languageCode: languageCode, voice: voice)) { [weak self] buffer in
-            guard let self, let pcm = buffer as? AVAudioPCMBuffer else { return }
-            guard pcm.frameLength == 0 else {
-                collector.append(pcm)
-                return
+        let candidates = usableVoices(for: languageCode)
+        guard index < candidates.count else {
+            if !candidates.isEmpty || index > 0 {
+                Self.logger.error("No voice could be captured; reading without the effect chain")
             }
-            // A zero-length buffer terminates synthesis for this utterance.
-            guard collector.finish() else { return }
-            let rendered = collector.drain()
-            self.queue.async {
-                self.playRendered(rendered.samples, sourceRate: rendered.rate, text: text,
-                                  languageCode: languageCode, voice: voice,
-                                  on: synthesizer, request: request)
-            }
-        }
-    }
-
-    private func playRendered(_ samples: [Float], sourceRate: Double, text: String,
-                              languageCode: String, voice: AVSpeechSynthesisVoice?,
-                              on synthesizer: AVSpeechSynthesizer, request: AudioPlaybackRequest) {
-        guard !request.isCancelled, speechRequest === request else { return }
-        guard !samples.isEmpty else {
-            // Nothing was rendered. Read the entry plainly rather than drop it.
-            Self.logger.error("Speech rendering produced no samples; reading without the effect chain")
-            speakDirectly(text: text, languageCode: languageCode, voice: voice,
+            speakDirectly(text: text, languageCode: languageCode,
+                          voice: voiceCandidates[languageCode]?.first,
                           on: synthesizer, request: request)
             return
         }
+        let voice = candidates[index]
+        let attempt = SpeechAttempt()
+        synthesizer.write(Self.utterance(text: text, languageCode: languageCode, voice: voice)) { [weak self] buffer in
+            guard let self, let pcm = buffer as? AVAudioPCMBuffer else { return }
+            guard pcm.frameLength == 0 else {
+                attempt.collector.append(pcm)
+                return
+            }
+            // A zero-length buffer terminates synthesis for this utterance.
+            guard attempt.settle() else { return }
+            attempt.collector.finish()
+            let rendered = attempt.collector.drain()
+            self.queue.async {
+                self.finishRender(rendered.samples, sourceRate: rendered.rate, voice: voice,
+                                  text: text, languageCode: languageCode, attempt: index,
+                                  on: synthesizer, request: request)
+            }
+        }
+        queue.asyncAfter(deadline: .now() + Self.renderTimeout) { [weak self] in
+            guard let self, attempt.settle() else { return }
+            attempt.collector.finish()
+            Self.logger.error("Speech synthesis did not return for \(voice.identifier, privacy: .public)")
+            self.retire(voice, text: text, languageCode: languageCode, attempt: index,
+                        on: synthesizer, request: request)
+        }
+    }
+
+    private func finishRender(_ samples: [Float], sourceRate: Double, voice: AVSpeechSynthesisVoice,
+                              text: String, languageCode: String, attempt index: Int,
+                              on synthesizer: AVSpeechSynthesizer, request: AudioPlaybackRequest) {
+        guard !request.isCancelled, speechRequest === request else { return }
+        var peak: Float = 0
+        for sample in samples { peak = max(peak, abs(sample)) }
+        guard !samples.isEmpty, peak >= Self.silenceFloor else {
+            // Scheduling this would light the reading indicator and play
+            // nothing, which is how this failure hid in the first place.
+            Self.logger.error("\(voice.identifier, privacy: .public) rendered silence; trying another voice")
+            retire(voice, text: text, languageCode: languageCode, attempt: index,
+                   on: synthesizer, request: request)
+            return
+        }
+        playRendered(samples, sourceRate: sourceRate, request: request)
+    }
+
+    /// Drop a voice for the rest of this launch and retry with the next.
+    private func retire(_ voice: AVSpeechSynthesisVoice, text: String, languageCode: String,
+                        attempt index: Int, on synthesizer: AVSpeechSynthesizer,
+                        request: AudioPlaybackRequest) {
+        guard !request.isCancelled, speechRequest === request else { return }
+        unusableVoices.insert(voice.identifier)
+        // The retired voice has left the list, so the same index is the next
+        // candidate rather than the one that just failed.
+        render(text: text, languageCode: languageCode, attempt: index,
+               on: synthesizer, request: request)
+    }
+
+    private func playRendered(_ samples: [Float], sourceRate: Double, request: AudioPlaybackRequest) {
         do {
             try startEngine()
             guard let speechPlayer,
@@ -492,6 +554,24 @@ nonisolated final class AudioPlaybackWorker: DeviceAudioPlayback, @unchecked Sen
     }
 }
 
+/// One synthesis attempt with one voice. Either the terminator arrives or the
+/// deadline does; this decides which got there first, so a late callback
+/// cannot schedule a reading the timeout already gave up on.
+nonisolated private final class SpeechAttempt: @unchecked Sendable {
+    let collector = SpeechSampleCollector()
+    private let lock = NSLock()
+    private var settled = false
+
+    /// True only for the first caller.
+    func settle() -> Bool {
+        lock.withLock {
+            if settled { return false }
+            settled = true
+            return true
+        }
+    }
+}
+
 /// Collects the buffers `AVSpeechSynthesizer.write` delivers. The callback
 /// arrives on the synthesizer's own queue, so the samples are guarded and the
 /// terminator is latched: a repeated zero-length buffer must not schedule the
@@ -502,7 +582,8 @@ nonisolated private final class SpeechSampleCollector: @unchecked Sendable {
     private var rate = DeviceSoundWave.sampleRate
     private var finished = false
 
-    /// True only for the first caller.
+    /// Stops further accumulation. True only for the first caller.
+    @discardableResult
     func finish() -> Bool {
         lock.withLock {
             if finished { return false }
