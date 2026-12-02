@@ -94,6 +94,18 @@ nonisolated final class AudioPlaybackWorker: DeviceAudioPlayback, @unchecked Sen
     /// `isSpeaking` only covers its direct output, which the retro path bypasses.
     private var speechPlaying = false
     private let retroVoice = RetroVoiceProcessor(preset: .classic)
+    /// Diagnostic build: read entries with a standalone synthesizer on the
+    /// system's own audio session, skipping voice selection, buffer capture,
+    /// the effect chain and this class's engine.
+    ///
+    /// Narration went silent on a device where the system's own Speak Selection
+    /// works, and the retro path and the app's audio graph could not be ruled
+    /// out separately: the plain-speech fallback reused the same synthesizer and
+    /// reselected the same preferred voice, so it was never an independent
+    /// path. This is the shortest route to audible speech; what it proves is
+    /// which half of the pipeline to look at, so it is temporary.
+    private let plainSpeechDiagnostic = true
+    private var diagnosticSynthesizer: AVSpeechSynthesizer?
 
     init(soundVolume: Float = 0.32, speechVolume: Float = 0.9) {
         self.soundVolume = soundVolume
@@ -299,6 +311,10 @@ nonisolated final class AudioPlaybackWorker: DeviceAudioPlayback, @unchecked Sen
     }
 
     func speak(_ text: String, languageCode: String, request: AudioPlaybackRequest) {
+        if plainSpeechDiagnostic {
+            speakPlainly(text, languageCode: languageCode, request: request)
+            return
+        }
         queue.async {
             guard !request.isCancelled else { return }
             let interval = DexPerformance.begin("Audio Speech Startup")
@@ -318,6 +334,36 @@ nonisolated final class AudioPlaybackWorker: DeviceAudioPlayback, @unchecked Sen
             guard !request.isCancelled else { return }
             self.render(text: text, languageCode: languageCode, attempt: 0,
                         on: synthesizer, request: request)
+        }
+    }
+
+    /// Diagnostic path: the shortest route from text to audible speech.
+    ///
+    /// Deliberately shares nothing with the retro path. Its own synthesizer on
+    /// the system audio session (`usesApplicationAudioSession = false`), the
+    /// system's default voice for the language rather than a chosen one, and
+    /// `speak` rather than `write`, so no capture, resampling, effect chain,
+    /// engine node or mixer gain of this class is involved.
+    private func speakPlainly(_ text: String, languageCode: String, request: AudioPlaybackRequest) {
+        queue.async {
+            guard !request.isCancelled else { return }
+            let synthesizer: AVSpeechSynthesizer
+            if let existing = self.diagnosticSynthesizer {
+                synthesizer = existing
+                synthesizer.stopSpeaking(at: .immediate)
+            } else {
+                synthesizer = AVSpeechSynthesizer()
+                self.diagnosticSynthesizer = synthesizer
+            }
+            let utterance = AVSpeechUtterance(string: text)
+            utterance.voice = AVSpeechSynthesisVoice(language: languageCode)
+            utterance.volume = 1
+            guard !request.isCancelled else { return }
+            let observer = SpeechPlaybackObserver(utterance: utterance, request: request)
+            self.speechObserver = observer
+            synthesizer.delegate = observer
+            Self.logger.notice("Diagnostic plain speech: \(languageCode, privacy: .public), voice \(utterance.voice?.identifier ?? "system default", privacy: .public)")
+            synthesizer.speak(utterance)
         }
     }
 
@@ -516,6 +562,7 @@ nonisolated final class AudioPlaybackWorker: DeviceAudioPlayback, @unchecked Sen
             self.speechPlaying = false
             self.speechPlayer?.stop()
             self.synthesizer?.stopSpeaking(at: .immediate)
+            self.diagnosticSynthesizer?.stopSpeaking(at: .immediate)
         }
     }
 
@@ -526,9 +573,10 @@ nonisolated final class AudioPlaybackWorker: DeviceAudioPlayback, @unchecked Sen
                 let progress = self.rendered.snapshot
                 continuation.resume(returning: Status(
                     cachedSoundCount: self.buffers.count,
-                    hasSpeechSynthesizer: self.synthesizer != nil,
+                    hasSpeechSynthesizer: self.synthesizer != nil || self.diagnosticSynthesizer != nil,
                     soundIsPlaying: self.currentRequest != nil && (self.player?.isPlaying ?? false),
-                    speechIsSpeaking: self.speechPlaying || (self.synthesizer?.isSpeaking ?? false),
+                    speechIsSpeaking: self.speechPlaying || (self.synthesizer?.isSpeaking ?? false)
+                        || (self.diagnosticSynthesizer?.isSpeaking ?? false),
                     renderedFrames: progress.frames,
                     renderedSignalFrames: progress.signalFrames,
                     outputPorts: AVAudioSession.sharedInstance().currentRoute.outputs.map { $0.portType.rawValue },
