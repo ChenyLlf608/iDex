@@ -14,6 +14,10 @@ final class DeviceAudio {
     static let shared = DeviceAudio()
 
     private(set) var isSpeaking = false
+    /// Stage-by-stage account of the last reading, shown on screen.
+    /// Diagnostic only: narration can fall silent at several points without
+    /// raising an error, and a sideloaded build has no console to read.
+    private(set) var speechDiagnostic = ""
 
     var isSoundEnabled: Bool {
         didSet {
@@ -100,12 +104,18 @@ final class DeviceAudio {
     func speak(_ text: String, languageCode: String) {
         guard isActive, isSoundEnabled, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         stopSpeaking()
+        speechDiagnostic = ""
         let generation = speechGeneration
         let request = AudioPlaybackRequest { [weak self] speaking in
             Task { @MainActor [weak self] in
                 guard let self, generation == self.speechGeneration,
                       self.isActive, self.isSoundEnabled else { return }
                 self.isSpeaking = speaking
+            }
+        } trace: { [weak self] step in
+            Task { @MainActor [weak self] in
+                guard let self, generation == self.speechGeneration else { return }
+                self.speechDiagnostic += (self.speechDiagnostic.isEmpty ? "" : "\n") + step
             }
         }
         speechRequest = request

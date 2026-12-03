@@ -19,9 +19,12 @@ nonisolated final class AudioPlaybackRequest: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
     private let speechActivity: (@Sendable (Bool) -> Void)?
+    private let trace: (@Sendable (String) -> Void)?
 
-    init(speechActivity: (@Sendable (Bool) -> Void)? = nil) {
+    init(speechActivity: (@Sendable (Bool) -> Void)? = nil,
+         trace: (@Sendable (String) -> Void)? = nil) {
         self.speechActivity = speechActivity
+        self.trace = trace
     }
 
     var isCancelled: Bool { lock.withLock { cancelled } }
@@ -30,6 +33,13 @@ nonisolated final class AudioPlaybackRequest: @unchecked Sendable {
     func reportSpeechActivity(_ speaking: Bool) {
         guard !isCancelled else { return }
         speechActivity?(speaking)
+    }
+
+    /// Report a stage of the reading. Diagnostic only: the narration pipeline
+    /// has several places where it can fall silent without raising an error,
+    /// and on a sideloaded build there is no console to read.
+    func note(_ step: String) {
+        trace?(step)
     }
 }
 
@@ -94,17 +104,13 @@ nonisolated final class AudioPlaybackWorker: DeviceAudioPlayback, @unchecked Sen
     /// `isSpeaking` only covers its direct output, which the retro path bypasses.
     private var speechPlaying = false
     private let retroVoice = RetroVoiceProcessor(preset: .classic)
-    /// Diagnostic build: read entries with a standalone synthesizer on the
-    /// system's own audio session, skipping voice selection, buffer capture,
-    /// the effect chain and this class's engine.
+    /// Diagnostic build: route narration through the standalone synthesizer
+    /// proven audible, instead of the capture-and-effects path.
     ///
-    /// Narration went silent on a device where the system's own Speak Selection
-    /// works, and the retro path and the app's audio graph could not be ruled
-    /// out separately: the plain-speech fallback reused the same synthesizer and
-    /// reselected the same preferred voice, so it was never an independent
-    /// path. This is the shortest route to audible speech; what it proves is
-    /// which half of the pipeline to look at, so it is temporary.
-    private let plainSpeechDiagnostic = true
+    /// Off while the effects path is being traced on device; the trace reports
+    /// each stage with its measured numbers, which is the only way to tell
+    /// these stages apart on a sideloaded build.
+    private let plainSpeechDiagnostic = false
     private var diagnosticSynthesizer: AVSpeechSynthesizer?
 
     init(soundVolume: Float = 0.32, speechVolume: Float = 0.9) {
@@ -444,12 +450,14 @@ nonisolated final class AudioPlaybackWorker: DeviceAudioPlayback, @unchecked Sen
             if !candidates.isEmpty || index > 0 {
                 Self.logger.error("No voice could be captured; reading without the effect chain")
             }
+            request.note("无可捕获音色→普通朗读")
             speakDirectly(text: text, languageCode: languageCode,
                           voice: voiceCandidates[languageCode]?.first,
                           on: synthesizer, request: request)
             return
         }
         let voice = candidates[index]
+        request.note("音色\(index + 1)/\(candidates.count) \(voice.identifier.split(separator: ".").last ?? "?")")
         let attempt = SpeechAttempt()
         synthesizer.write(Self.utterance(text: text, languageCode: languageCode, voice: voice)) { [weak self] buffer in
             guard let self, let pcm = buffer as? AVAudioPCMBuffer else { return }
@@ -471,6 +479,7 @@ nonisolated final class AudioPlaybackWorker: DeviceAudioPlayback, @unchecked Sen
             guard let self, attempt.settle() else { return }
             attempt.collector.finish()
             Self.logger.error("Speech synthesis did not return for \(voice.identifier, privacy: .public)")
+            request.note("合成超时")
             self.retire(voice, text: text, languageCode: languageCode, attempt: index,
                         on: synthesizer, request: request)
         }
@@ -479,13 +488,18 @@ nonisolated final class AudioPlaybackWorker: DeviceAudioPlayback, @unchecked Sen
     private func finishRender(_ samples: [Float], sourceRate: Double, voice: AVSpeechSynthesisVoice,
                               text: String, languageCode: String, attempt index: Int,
                               on synthesizer: AVSpeechSynthesizer, request: AudioPlaybackRequest) {
-        guard !request.isCancelled, speechRequest === request else { return }
+        guard !request.isCancelled, speechRequest === request else {
+            request.note("请求已失效")
+            return
+        }
         var peak: Float = 0
         for sample in samples { peak = max(peak, abs(sample)) }
+        request.note("捕获\(samples.count)样本 @\(Int(sourceRate))Hz 峰值\(String(format: "%.3f", peak))")
         guard !samples.isEmpty, peak >= Self.silenceFloor else {
             // Scheduling this would light the reading indicator and play
             // nothing, which is how this failure hid in the first place.
             Self.logger.error("\(voice.identifier, privacy: .public) rendered silence; trying another voice")
+            request.note("静音→换音色")
             retire(voice, text: text, languageCode: languageCode, attempt: index,
                    on: synthesizer, request: request)
             return
@@ -512,7 +526,12 @@ nonisolated final class AudioPlaybackWorker: DeviceAudioPlayback, @unchecked Sen
                   let format = AVAudioFormat(standardFormatWithSampleRate: DeviceSoundWave.sampleRate, channels: 1)
             else { throw PlaybackError.invalidFormat }
             var voiced = RetroVoiceProcessor.resample(samples, from: sourceRate, to: DeviceSoundWave.sampleRate)
+            var resampledPeak: Float = 0
+            for sample in voiced { resampledPeak = max(resampledPeak, abs(sample)) }
             retroVoice.process(&voiced, sampleRate: DeviceSoundWave.sampleRate)
+            var processedPeak: Float = 0
+            for sample in voiced { processedPeak = max(processedPeak, abs(sample)) }
+            request.note("重采样\(voiced.count)样本 峰值\(String(format: "%.3f", resampledPeak))→音效后\(String(format: "%.3f", processedPeak))")
             var frames = [Float](repeating: 0, count: Int(Self.speechLeadIn * DeviceSoundWave.sampleRate))
             frames.append(contentsOf: voiced)
             guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames.count)),
@@ -528,6 +547,7 @@ nonisolated final class AudioPlaybackWorker: DeviceAudioPlayback, @unchecked Sen
             speechPlayer.scheduleBuffer(buffer, atTime: nil, options: [], completionCallbackType: .dataPlayedBack) { [weak self] in
                 guard let self else { return }
                 self.queue.async {
+                    request.note("播放完毕")
                     guard self.speechRequest === request else { return }
                     self.speechRequest = nil
                     self.speechPlaying = false
@@ -535,8 +555,10 @@ nonisolated final class AudioPlaybackWorker: DeviceAudioPlayback, @unchecked Sen
                 }
             }
             try speechPlayer.playAudio()
+            request.note("引擎\(engine?.isRunning == true ? "运行中" : "未运行") 节点\(speechPlayer.isPlaying ? "播放中" : "未播放") 增益\(String(format: "%.2f", speechVolume))")
         } catch {
             Self.logger.error("Speech playback failed: \(error.localizedDescription, privacy: .public)")
+            request.note("播放异常 \(error.localizedDescription)")
             speechPlaying = false
             request.reportSpeechActivity(false)
         }

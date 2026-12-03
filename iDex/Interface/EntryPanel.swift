@@ -116,6 +116,16 @@ struct EntryPanel: View {
                     Button { store.audio.stopSpeaking() } label: { Image(systemName: "stop.fill") }
                         .accessibilityLabel(store.text("Stop reading", "停止朗读", "読み上げを停止"))
                 }.buttonStyle(HardwareButtonStyle())
+                // Diagnostic readout for the narration pipeline. Temporary: it
+                // reports what each stage measured, because a sideloaded build
+                // offers no other way to see where a silent reading stopped.
+                if !store.audio.speechDiagnostic.isEmpty {
+                    Text(store.audio.speechDiagnostic)
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(DexTheme.cream.opacity(0.75))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                }
                 HStack {
                     Button { store.showingCatalog = true; store.audio.play(.button) } label: {
                         HStack(spacing: 8) {
